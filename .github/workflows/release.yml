@@ -1,0 +1,107 @@
+name: release
+
+# Never add a pull_request trigger: this repo is public, and this job holds the signing certificate.
+on:
+  schedule: [{ cron: '7,22,37,52 * * * *' }]
+  workflow_dispatch:
+permissions: {}
+# One at a time, so two versions never cross.
+concurrency: { group: release }
+
+env:
+  FROM: https://denno.kybernesis.ai/mac
+  REPO: ${{ github.repository }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: { contents: write }
+    outputs: { version: '${{ steps.look.outputs.version }}', app: '${{ steps.look.outputs.app }}' }
+    steps:
+      - uses: actions/checkout@v5
+      - id: look
+        run: |
+          app=$(curl -fsS --retry 3 --max-time 30 "$FROM/app.json" | jq -ce 'select((.id | test("^[0-9a-f]{64}$")) and (.sha256 | test("^[0-9a-f]{64}$")) and (.electron | test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))) | {id, sha256, electron}')
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "$(jq -r .id source.json)" = "$(jq -r .id <<< "$app")" ]; then echo 'Nothing new.'; exit 0; fi
+          version=$(jq -r '.version | split(".") | "\(.[0]).\(.[1]).\((.[2] | tonumber) + 1)"' source.json)
+          jq -n --arg version "$version" --arg id "$(jq -r .id <<< "$app")" '{$version, $id}' > source.json
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -qm "denno $version" source.json
+          git push -q
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: look
+    if: needs.look.outputs.version != ''
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions: { contents: write }
+    env: { VERSION: '${{ needs.look.outputs.version }}', APP: '${{ needs.look.outputs.app }}' }
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v5
+        with: { node-version: 24 }
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Fetch what goes in
+        run: |
+          curl -fsS --retry 3 -o app.tar.gz "$FROM/$(jq -r .id <<< "$APP").tar.gz"
+          echo "$(jq -r .sha256 <<< "$APP")  app.tar.gz" | shasum -a 256 -c
+          mkdir app && tar -xzf app.tar.gz -C app
+      - name: Pack, sign, notarize and keep as a draft
+        run: |
+          (umask 077; printf '%s' "$KEY" > "$APPLE_API_KEY")
+          npx electron-builder --projectDir app --mac --publish always -c.electronVersion="$(jq -r .electron <<< "$APP")" -c.extraMetadata.version="$VERSION" -c.forceCodeSigning=true -c.npmRebuild=false
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          KEY: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY: ${{ runner.temp }}/apple.p8
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+      - if: always()
+        run: rm -f "$RUNNER_TEMP/apple.p8"
+      # As somebody who downloaded it: from the disk image, and the way macOS checks it before the first opening.
+      - name: Check it opens
+        run: |
+          hdiutil attach -nobrowse -readonly -mountpoint /tmp/dmg app/release/denno.dmg
+          ditto /tmp/dmg/denno.app /Applications/denno.app
+          hdiutil detach /tmp/dmg
+          codesign --verify --deep --strict --verbose=2 /Applications/denno.app
+          codesign -dv /Applications/denno.app 2>&1 | grep -x 'TeamIdentifier=JQPJ9R933B'
+          xcrun stapler validate /Applications/denno.app
+          spctl --assess --type execute --verbose=2 /Applications/denno.app
+          test "$(plutil -extract CFBundleShortVersionString raw /Applications/denno.app/Contents/Info.plist)" = "$VERSION"
+          /Applications/denno.app/Contents/MacOS/denno > /tmp/denno.log 2>&1 & pid=$!
+          sleep 20
+          kill -0 "$pid" || { echo '::error::It stopped by itself'; cat /tmp/denno.log; exit 1; }
+          kill "$pid"
+      - name: Publish
+        run: gh release edit "v$VERSION" -R "$REPO" --draft=false --latest --title "denno $VERSION" --notes 'Installed apps fetch this by themselves.'
+
+  # The version before this one, on a Mac of its own, has to turn into this one by itself.
+  updates:
+    needs: [look, build]
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions: { contents: read }
+    env: { VERSION: '${{ needs.look.outputs.version }}' }
+    steps:
+      - run: |
+          before=$(gh release list -R "$REPO" --exclude-drafts --limit 20 --json tagName --jq "[.[].tagName | select(. != \"v$VERSION\")][0] // empty")
+          if [ -z "$before" ]; then echo 'This is the first one: nothing to update from.'; exit 0; fi
+          gh release download "$before" -R "$REPO" -p '*.zip' -D /tmp/old
+          ditto -xk /tmp/old/*.zip /Applications
+          version() { plutil -extract CFBundleShortVersionString raw /Applications/denno.app/Contents/Info.plist; }
+          echo "Starting $(version)"
+          /Applications/denno.app/Contents/MacOS/denno > /tmp/denno.log 2>&1 & pid=$!
+          for _ in $(seq 60); do sleep 5; grep -q 'requested by Squirrel.Mac' /tmp/denno.log && break; done
+          # macOS still unpacks it and checks who signed it.
+          sleep 40
+          osascript -e 'quit app id "ai.kybernesis.denno"' || kill "$pid"
+          for _ in $(seq 30); do sleep 4; [ "$(version)" = "$VERSION" ] && { echo "Updated to $VERSION"; codesign --verify --deep --strict /Applications/denno.app; exit 0; }; done
+          echo "::error::Still $(version), not $VERSION"; cat /tmp/denno.log; exit 1

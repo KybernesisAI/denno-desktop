@@ -1,0 +1,10 @@
+{
+  "name": "@denno/desktop",
+  "productName": "denno",
+  "version": "0.1.7",
+  "description": "Your company’s spaces, agents and record in one place.",
+  "author": "Kybernesis <support@kybernesis.ai>",
+  "homepage": "https://kybernesis.ai",
+  "type": "module",
+  "main": "out/main.js"
+}
