@@ -55,7 +55,8 @@ jobs:
       - name: Pack, sign, notarize and keep as a draft
         run: |
           (umask 077; printf '%s' "$KEY" > "$APPLE_API_KEY")
-          npx electron-builder --projectDir app --mac --publish always -c.electronVersion="$(jq -r .electron <<< "$APP")" -c.extraMetadata.version="$VERSION" -c.forceCodeSigning=true -c.npmRebuild=false
+          # From inside: the entitlements are looked for from where this starts.
+          cd app && ../node_modules/.bin/electron-builder --mac --publish always -c.electronVersion="$(jq -r .electron <<< "$APP")" -c.extraMetadata.version="$VERSION" -c.forceCodeSigning=true -c.npmRebuild=false
         env:
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
