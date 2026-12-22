@@ -55,6 +55,8 @@ jobs:
       - name: Pack, sign, notarize and keep as a draft
         run: |
           (umask 077; printf '%s' "$KEY" > "$APPLE_API_KEY")
+          # The packer uploads several files at once, and each would make a draft of its own.
+          gh release create "v$VERSION" -R "$REPO" --draft --title "denno $VERSION" --notes ''
           # From inside: the entitlements are looked for from where this starts.
           cd app && ../node_modules/.bin/electron-builder --mac --publish always -c.electronVersion="$(jq -r .electron <<< "$APP")" -c.extraMetadata.version="$VERSION" -c.forceCodeSigning=true -c.npmRebuild=false
         env:
@@ -82,7 +84,10 @@ jobs:
           kill -0 "$pid" || { echo '::error::It stopped by itself'; cat /tmp/denno.log; exit 1; }
           kill "$pid"
       - name: Publish
-        run: gh release edit "v$VERSION" -R "$REPO" --draft=false --latest --title "denno $VERSION" --notes 'Installed apps fetch this by themselves.'
+        run: |
+          files=$(gh release view "v$VERSION" -R "$REPO" --json assets --jq '.assets[].name')
+          for f in denno.dmg "denno-$VERSION-mac-arm64.zip" latest-mac.yml; do grep -qxF "$f" <<< "$files" || { echo "::error::$f is missing"; exit 1; }; done
+          gh release edit "v$VERSION" -R "$REPO" --draft=false --latest --title "denno $VERSION" --notes 'Installed apps fetch this by themselves.'
 
   # The version before this one, on a Mac of its own, has to turn into this one by itself.
   updates:
